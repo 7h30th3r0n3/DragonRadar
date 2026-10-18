@@ -1,0 +1,45 @@
+// ============================================================================
+//  radar_types.h  -  types partages DragonRadar (header inclus -> auto-proto OK)
+// ============================================================================
+#pragma once
+#include <Arduino.h>
+
+// trame capturee (file RTOS depuis le callback promiscuous)
+struct RadarFrame {
+    int8_t   rssi;
+    uint8_t  channel;
+    uint8_t  type;       // 0=mgmt 1=ctrl 2=data 3=ext
+    uint8_t  subtype;    // 0..15
+    bool     hasSrc;     // false pour ACK/CTS (pas d'emetteur) -> stats only, pas de device
+    uint8_t  src[6];     // addr2 (emetteur reel) quand hasSrc
+    uint8_t  ssid_len;
+    char     ssid[33];   // SSID identite : beacon/probe-resp seulement
+    bool     hidden;     // beacon/proberesp avec SSID masque (tag0 longueur 0)
+    bool     hasTarget;  // frame d'attaque : addr1 = cible
+    uint8_t  target[6];
+    bool     eapol;      // data frame EAPOL (handshake en cours)
+};
+
+// appareil suivi (blip)
+struct RadarDev {
+    uint8_t  mac[6];
+    float    angle;          // deg, hash stable de la MAC
+    float    rssi;           // lisse
+    uint8_t  channel;
+    uint32_t last_seen;
+    uint32_t frames;
+    uint16_t fam[4];         // 0=mgmt 1=ctrl 2=data 3=attack
+    uint8_t  lastType, lastSub;
+    char     ssid[33];
+    bool     attack;
+    bool     active;
+    bool     hidden;         // SSID masque
+    bool     eapol;          // handshake EAPOL vu
+    bool     hasTarget;      // cible de la derniere attaque connue
+    uint8_t  target[6];
+};
+
+enum RView : uint8_t { RV_SPLASH, RV_RADAR, RV_TYPES, RV_LIST, RV_CHANS, RV_DETAIL };
+
+// classe de blip (couleur + forme distinctes) ; dans le header -> auto-proto OK
+enum BlipCls : uint8_t { BC_BEACON, BC_PROBE, BC_DATA, BC_CTRL, BC_MGMT, BC_ATTACK };

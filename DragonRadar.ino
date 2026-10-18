@@ -1,0 +1,366 @@
+// ============================================================================
+//  DragonRadar  -  Radar WiFi passif style Dragon Ball pour M5Stack StopWatch
+//  ESP32-S3 / AMOLED rond 466x466. Sniffer 802.11 2.4GHz (mode promiscuous),
+//  classification fine mgmt/ctrl/data, blips sur un scope radar vert phosphore.
+//  Detection deauth/disassoc (alerte). 100% PASSIF (ecoute seule, aucune emission).
+//
+//  Nav : A=navigue  A-hold=lock canal  B=select  B-hold/PWR=back
+//        swipe gauche/droite=change de vue (RADAR/TYPES/LIST)
+// ============================================================================
+
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <freertos/queue.h>
+#include <math.h>
+#include <stdarg.h>
+#include "radar_types.h"
+
+static const float DEG2RAD = 0.017453292f, RAD2DEG = 57.29578f;
+
+#define RADAR_MAX_DEV   64
+#define DEV_TIMEOUT_MS  12000      // blip inactif
+#define HOP_INTERVAL_MS 240
+#define CHAN_MIN 1
+#define CHAN_MAX 13
+
+// ───────────────────────── etat global ────────────────────────────────
+static QueueHandle_t radar_queue = nullptr;
+RadarDev  g_dev[RADAR_MAX_DEV];
+int       g_devCount = 0;
+uint32_t  g_sub[3][16];            // compteurs par type/sous-type (granularite max)
+uint32_t  g_totalFrames = 0;
+uint32_t  g_attackCount = 0;
+uint8_t   g_channel = 1;
+bool      g_chanLock = false;
+uint32_t  g_attackFlashUntil = 0;
+uint32_t  g_fpsWin = 0, g_fps = 0, g_fpsT0 = 0;   // trames/s
+volatile uint32_t g_dropped = 0;                  // trames perdues (file pleine) - ecrit par le callback
+bool      g_snifferOk = true;                     // false si la file RTOS n'a pas pu etre creee
+bool      g_alertOn = false;                      // bip deauth : OFF par defaut, activable
+uint32_t  g_chanFrames[14] = {}, g_chanAtk[14] = {};  // activite par canal 1..13
+int       g_minRssi = -99;                        // filtre declutter : cache les plus faibles
+bool      g_paused = false;                        // gel de la capture pour inspecter
+
+// vues / input
+RView g_view = RV_SPLASH, g_prevView = RV_RADAR;
+int   g_sel = 0;          // position dans g_order (ancree sur une MAC, voir selRecover)
+int   g_detailDev = -1;
+uint8_t g_anchorMac[6] = {}; bool g_haveAnchor = false;   // identite de la selection
+uint8_t g_detailMac[6] = {}; bool g_haveDetail = false;   // identite du device en DETAIL
+uint32_t g_splashUntil = 0, g_lastInput = 0;
+
+bool g_actNext=false, g_actPrev=false, g_actSelect=false, g_actBack=false, g_actAux=false, g_actLeft=false, g_actRight=false;
+bool g_actUp=false, g_actDown=false;   // swipe vertical (chan en lock, sinon aim/scroll)
+int  g_tapX=-1, g_tapY=-1;
+
+// ordre d'affichage (par RSSI desc) des appareils actifs
+int g_order[RADAR_MAX_DEV]; int g_orderCount = 0;
+void rebuildOrder() {
+    uint32_t now = millis();
+    g_orderCount = 0;
+    for (int i = 0; i < g_devCount; i++) {
+        if (now - g_dev[i].last_seen > DEV_TIMEOUT_MS) { g_dev[i].active = false; continue; }
+        g_dev[i].active = true;
+        if (g_dev[i].rssi < g_minRssi) continue;   // declutter : toujours suivi, juste masque
+        g_order[g_orderCount++] = i;
+    }
+    for (int a = 0; a < g_orderCount; a++)
+        for (int b = a+1; b < g_orderCount; b++)
+            if (g_dev[g_order[b]].rssi > g_dev[g_order[a]].rssi + 3) {
+                int t = g_order[a]; g_order[a] = g_order[b]; g_order[b] = t;
+            }
+}
+
+// ───────────────────────── classification ─────────────────────────────
+const char* RADAR_SUB_MGMT[16] = {"AssocReq","AssocResp","ReassocReq","ReassocResp","ProbeReq","ProbeResp","TimAdv","-","Beacon","ATIM","Disassoc","Auth","Deauth","Action","ActNoAck","-"};
+const char* RADAR_SUB_CTRL[16] = {"-","-","-","-","BeamRep","VHT/HE","-","CtrlWrap","BAckReq","BAck","PS-Poll","RTS","CTS","ACK","CF-End","CF-End+Ack"};
+const char* RADAR_SUB_DATA[16] = {"Data","Data+CFAck","Data+CFPoll","Data+CFAP","Null","CFAck","CFPoll","CFAckPoll","QoSData","QoSD+CFAck","QoSD+CFPoll","QoSD+CFAP","QoSNull","-","QoS+CFPoll","QoS+CFAP"};
+const char* radarSubName(uint8_t type, uint8_t sub) {
+    if (type == 0) return RADAR_SUB_MGMT[sub & 15];
+    if (type == 1) return RADAR_SUB_CTRL[sub & 15];
+    if (type == 2) return RADAR_SUB_DATA[sub & 15];
+    return "ext";
+}
+bool radarIsAttack(uint8_t type, uint8_t sub) { return type == 0 && (sub == 12 || sub == 10); } // deauth/disassoc
+int  radarFamily(uint8_t type, uint8_t sub) {   // 0=mgmt 1=ctrl 2=data 3=attack
+    if (radarIsAttack(type, sub)) return 3;
+    return (type == 1) ? 1 : (type == 2) ? 2 : 0;
+}
+
+// ───────────────────────── sniffer ────────────────────────────────────
+void radar_sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t ptype) {
+    const wifi_promiscuous_pkt_t* pkt = (const wifi_promiscuous_pkt_t*)buf;
+    const uint8_t* p = pkt->payload;
+    int len = pkt->rx_ctrl.sig_len;
+    if (len < 10 || !radar_queue) return;
+    uint16_t fc = p[0] | (p[1] << 8);
+    uint8_t type = (fc >> 2) & 3, sub = (fc >> 4) & 0xF;
+    RadarFrame f = {};
+    f.rssi = pkt->rx_ctrl.rssi;
+    f.channel = pkt->rx_ctrl.channel;
+    f.type = type; f.subtype = sub;
+    // ACK (sub 13) et CTS (sub 12) n'ont PAS d'addr2 (emetteur) : ne pas fabriquer
+    // de device a partir de l'adresse receveuse. addr2 = p+10 sinon.
+    bool hasTA = !(type == 1 && (sub == 12 || sub == 13));
+    if (hasTA && len >= 16) { memcpy(f.src, p + 10, 6); f.hasSrc = true; }
+    // SSID = identite reelle uniquement pour beacon (8) / probe-resp (5), qui viennent des APs.
+    // (le SSID d'un probe-req est le reseau CHERCHE par un client, pas son identite.)
+    if (type == 0 && (sub == 8 || sub == 5)) {
+        int i = 36;                                          // 24 header + 12 params fixes
+        while (i + 2 <= len) {
+            uint8_t tag = p[i], tl = p[i + 1];
+            if (i + 2 + tl > len) break;
+            if (tag == 0) {   // SSID (tag 0) : longueur 0 = reseau masque
+                uint8_t n = tl > 32 ? 32 : tl; memcpy(f.ssid, p + i + 2, n); f.ssid[n] = 0; f.ssid_len = n;
+                if (tl == 0) f.hidden = true;
+                break;
+            }
+            i += 2 + tl;
+        }
+    }
+    // frame d'attaque : addr1 (p+4) = cible visee par la deauth/disassoc
+    if (radarIsAttack(type, sub) && len >= 10) { memcpy(f.target, p + 4, 6); f.hasTarget = true; }
+    // data non protege : LLC/SNAP + ethertype EAPOL (88 8E) -> handshake en cours
+    if (type == 2 && !(fc & 0x4000)) {                        // bit protege (WEP/CCMP) a 0
+        int hl = 24 + ((sub & 8) ? 2 : 0);                    // +2 si QoS data
+        if (len >= hl + 8) {
+            const uint8_t* s = p + hl;
+            if (s[0]==0xAA && s[1]==0xAA && s[2]==0x03 && s[6]==0x88 && s[7]==0x8E) f.eapol = true;
+        }
+    }
+    if (xQueueSend(radar_queue, &f, 0) != pdTRUE) g_dropped++;   // file pleine -> comptabilise
+}
+
+uint32_t macHash(const uint8_t* m) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 6; i++) { h ^= m[i]; h *= 16777619u; }
+    return h;
+}
+int radarFindDev(const uint8_t* mac) {
+    for (int i = 0; i < g_devCount; i++) if (memcmp(g_dev[i].mac, mac, 6) == 0) return i;
+    int idx = -1;
+    if (g_devCount < RADAR_MAX_DEV) idx = g_devCount++;
+    else {   // table pleine : evince le plus vieux non-attaque ; si tous attaque, le plus vieux tout court
+        uint32_t oldest = 0xFFFFFFFF, oldestAnyT = 0xFFFFFFFF; int oldestAny = 0;
+        for (int i = 0; i < g_devCount; i++) {
+            if (g_dev[i].last_seen < oldestAnyT) { oldestAnyT = g_dev[i].last_seen; oldestAny = i; }
+            if (!g_dev[i].attack && g_dev[i].last_seen <= oldest) { oldest = g_dev[i].last_seen; idx = i; }
+        }
+        if (idx < 0) idx = oldestAny;   // flood deauth : ne pas se bloquer sur le slot 0
+    }
+    memset(&g_dev[idx], 0, sizeof(RadarDev));
+    memcpy(g_dev[idx].mac, mac, 6);
+    g_dev[idx].angle = (macHash(mac) % 3600) / 10.0f;
+    g_dev[idx].rssi = -99;
+    return idx;
+}
+void radarTriggerAlert() {
+    g_attackFlashUntil = millis() + 400;   // flash visuel
+    if (g_alertOn) M5.Speaker.tone(2000, 60);   // bip court, seulement si active
+}
+void radarProcess(const RadarFrame& f) {
+    g_totalFrames++; g_fpsWin++;
+    g_sub[f.type > 2 ? 2 : f.type][f.subtype & 15]++;
+    uint8_t ch = (f.channel >= 1 && f.channel <= 13) ? f.channel : 0;   // activite par canal
+    g_chanFrames[ch]++;
+    bool attack = radarIsAttack(f.type, f.subtype);
+    if (attack) { g_attackCount++; g_chanAtk[ch]++; radarTriggerAlert(); }   // compte meme sans emetteur
+    if (!f.hasSrc) return;                                   // ACK/CTS : stats seules, pas de device
+    int d = radarFindDev(f.src);
+    if (d < 0) return;
+    RadarDev& dev = g_dev[d];
+    dev.rssi = dev.frames ? (dev.rssi * 0.7f + f.rssi * 0.3f) : f.rssi;   // lissage
+    dev.channel = f.channel;
+    dev.last_seen = millis();
+    dev.frames++;
+    dev.fam[radarFamily(f.type, f.subtype)]++;
+    dev.lastType = f.type; dev.lastSub = f.subtype;
+    dev.active = true;
+    if (f.ssid_len && f.ssid[0]) { strncpy(dev.ssid, f.ssid, 32); dev.ssid[32] = 0; }
+    if (f.hidden) dev.hidden = true;
+    if (f.eapol)  dev.eapol = true;
+    if (attack) { dev.attack = true; if (f.hasTarget) { memcpy(dev.target, f.target, 6); dev.hasTarget = true; } }
+}
+void radarServiceRx() {
+    if (!radar_queue) return;
+    RadarFrame f; int guard = 48;
+    while (guard-- > 0 && xQueueReceive(radar_queue, &f, 0) == pdTRUE) radarProcess(f);
+    uint32_t now = millis();
+    if (now - g_fpsT0 >= 1000) { g_fps = g_fpsWin; g_fpsWin = 0; g_fpsT0 = now; }
+}
+
+// ───────────────────────── canaux ─────────────────────────────────────
+void radarHop() {
+    static uint32_t last = 0;
+    if (g_chanLock) return;
+    uint32_t now = millis();
+    if (now - last < HOP_INTERVAL_MS) return;
+    last = now;
+    g_channel++; if (g_channel > CHAN_MAX) g_channel = CHAN_MIN;
+    esp_wifi_set_channel(g_channel, WIFI_SECOND_CHAN_NONE);
+}
+void radarSnifferStart() {
+    WiFi.mode(WIFI_MODE_STA);
+    WiFi.disconnect();
+    esp_wifi_set_promiscuous(false);
+    radar_queue = xQueueCreate(64, sizeof(RadarFrame));
+    if (!radar_queue) { g_snifferOk = false; Serial.println("[RADAR] xQueueCreate FAIL"); return; }  // visible au lieu de 'canal muet'
+    wifi_promiscuous_filter_t filt = {};
+    filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA | WIFI_PROMIS_FILTER_MASK_CTRL;
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(radar_sniffer_cb);
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(g_channel, WIFI_SECOND_CHAN_NONE);
+}
+
+// ───────────────────────── input ──────────────────────────────────────
+static int touchStartX=-1, touchStartY=-1; static bool touchDown=false; static uint32_t touchStartMs=0;
+void pollInput() {
+    g_actNext=g_actPrev=g_actSelect=g_actBack=g_actAux=g_actLeft=g_actRight=false;
+    g_actUp=g_actDown=false;
+    g_tapX=g_tapY=-1; bool any=false;
+    if (M5.BtnA.wasClicked()) { g_actNext = true; any=true; }
+    if (M5.BtnA.wasHold())    { g_actAux  = true; any=true; }
+    if (M5.BtnB.wasClicked()) { g_actSelect = true; any=true; }
+    if (M5.BtnB.wasHold())    { g_actBack = true; any=true; }
+    if (M5.BtnPWR.wasClicked()){ g_actBack = true; any=true; }
+    auto t = M5.Touch.getDetail();
+    if (t.isPressed()) { if (!touchDown) { touchDown = true; touchStartX = t.x; touchStartY = t.y; touchStartMs = millis(); } }
+    else if (touchDown) {
+        touchDown = false; any=true;
+        int dx = t.x - touchStartX, dy = t.y - touchStartY, adx = abs(dx), ady = abs(dy);
+        uint32_t dur = millis() - touchStartMs;
+        if (adx < 45 && ady < 45) { g_tapX = touchStartX; g_tapY = touchStartY; }
+        else if (dur < 400) {
+            if (ady > adx * 3 / 2) { if (dy < 0) g_actUp = true; else g_actDown = true; }
+            else if (adx > ady * 3 / 2) { if (dx > 0) g_actRight = true; else g_actLeft = true; }
+        }
+    }
+    if (any) g_lastInput = millis();
+}
+
+// ───────────────────────── app logic ──────────────────────────────────
+void selAnchor() {   // fige l'identite (MAC) du device selectionne
+    if (g_orderCount > 0) { memcpy(g_anchorMac, g_dev[g_order[g_sel]].mac, 6); g_haveAnchor = true; }
+}
+void cycleSel(int dir) {
+    if (g_orderCount == 0) { g_sel = 0; return; }
+    g_sel = (g_sel + dir + g_orderCount) % g_orderCount;
+    selAnchor();
+}
+// apres rebuildOrder : remet g_sel sur le device ancre (il a pu changer de rang)
+void selRecover() {
+    if (g_haveAnchor)
+        for (int oi = 0; oi < g_orderCount; oi++)
+            if (!memcmp(g_dev[g_order[oi]].mac, g_anchorMac, 6)) { g_sel = oi; return; }
+    if (g_sel >= g_orderCount) g_sel = g_orderCount > 0 ? g_orderCount - 1 : 0;
+    if (g_sel < 0) g_sel = 0;
+}
+int detailFind() {   // index du device affiche en DETAIL, ou -1 s'il a disparu
+    if (!g_haveDetail) return -1;
+    for (int i = 0; i < g_devCount; i++) if (!memcmp(g_dev[i].mac, g_detailMac, 6)) return i;
+    return -1;
+}
+void openDetail(RView from) {
+    if (g_orderCount > 0) { memcpy(g_detailMac, g_dev[g_order[g_sel]].mac, 6); g_haveDetail = true; g_prevView = from; g_view = RV_DETAIL; }
+}
+// hit-test : index d'ordre du blip le plus proche de (tx,ty) sur le scope, ou -1
+int radarHitTest(int tx, int ty) {
+    const int rcx = 233, rcy = 244; const float R = 192;
+    int best = -1; float bestd = 26 * 26;
+    for (int oi = 0; oi < g_orderCount; oi++) {
+        RadarDev& d = g_dev[g_order[oi]];
+        float a = d.angle * DEG2RAD, frac = rssiToFrac(d.rssi);
+        float bx = rcx + sinf(a) * frac * R, by = rcy - cosf(a) * frac * R;
+        float dd = (bx - tx) * (bx - tx) + (by - ty) * (by - ty);
+        if (dd < bestd) { bestd = dd; best = oi; }
+    }
+    return best;
+}
+// change le canal manuellement (verrouille dessus) ; borne 1..13
+void chanStep(int dir) {
+    int c = (int)g_channel + dir;
+    if (c > CHAN_MAX) c = CHAN_MIN; if (c < CHAN_MIN) c = CHAN_MAX;
+    g_channel = (uint8_t)c;
+    g_chanLock = true;                          // selectionner un canal = se verrouiller dessus
+    esp_wifi_set_channel(g_channel, WIFI_SECOND_CHAN_NONE);
+}
+void appUpdate() {
+    // rebuild de l'ordre au plus 1x/40ms (sort O(n^2)) ; selection ancree sur la MAC
+    static uint32_t lastOrder = 0; uint32_t now = millis();
+    if (!g_paused && now - lastOrder >= 40) { rebuildOrder(); selRecover(); lastOrder = now; }
+
+    switch (g_view) {
+    case RV_SPLASH:
+        if (millis() > g_splashUntil || g_actSelect || g_tapX >= 0) g_view = RV_RADAR;
+        break;
+    case RV_RADAR:
+        if (g_actNext) cycleSel(+1);                 // BtnA : viser
+        if (g_actAux)  { g_chanLock = !g_chanLock; } // BtnA-hold : lock/hop
+        if (g_actBack) { g_alertOn = !g_alertOn; }   // BtnB-hold/PWR : bip deauth on/off
+        // swipe bas = suivant, haut = precedent ; si locke -> change de canal
+        if (g_chanLock) { if (g_actDown) chanStep(+1); if (g_actUp) chanStep(-1); }
+        else            { if (g_actDown) cycleSel(+1); if (g_actUp) cycleSel(-1); }
+        if (g_actRight) g_view = RV_TYPES;
+        if (g_actLeft)  g_view = RV_CHANS;
+        if (g_actSelect) openDetail(RV_RADAR);
+        if (g_tapX >= 0) { int oi = radarHitTest(g_tapX, g_tapY); if (oi >= 0) { g_sel = oi; selAnchor(); openDetail(RV_RADAR); } }
+        break;
+    case RV_TYPES:
+        if (g_actRight) g_view = RV_LIST;
+        if (g_actLeft)  g_view = RV_RADAR;
+        if (g_actBack)  g_view = RV_RADAR;
+        break;
+    case RV_LIST:
+        if (g_actNext || g_actDown) cycleSel(+1);
+        if (g_actUp) cycleSel(-1);
+        if (g_actRight) g_view = RV_CHANS;
+        if (g_actLeft)  g_view = RV_TYPES;
+        if (g_actSelect || g_tapX >= 0) openDetail(RV_LIST);
+        if (g_actBack)  g_view = RV_RADAR;
+        break;
+    case RV_CHANS:
+        if (g_actRight) g_view = RV_RADAR;
+        if (g_actLeft)  g_view = RV_LIST;
+        if (g_actBack)  g_view = RV_RADAR;
+        if (g_actDown)  { g_minRssi -= 5; if (g_minRssi < -99) g_minRssi = -99; }  // montre plus faible
+        if (g_actUp)    { g_minRssi += 5; if (g_minRssi > -40) g_minRssi = -40; }  // cache les faibles
+        if (g_actSelect || g_tapX >= 0) g_paused = !g_paused;
+        break;
+    case RV_DETAIL:
+        if (g_actBack) g_view = g_prevView;
+        // navigation = re-ancre le detail ; sans input, l'identite reste figee (device "perdu" si il expire)
+        if (g_actNext || g_actDown) { cycleSel(+1); if (g_orderCount > 0) memcpy(g_detailMac, g_dev[g_order[g_sel]].mac, 6); }
+        if (g_actUp)                { cycleSel(-1); if (g_orderCount > 0) memcpy(g_detailMac, g_dev[g_order[g_sel]].mac, 6); }
+        break;
+    }
+}
+
+// ───────────────────────── setup / loop ───────────────────────────────
+void setup() {
+    auto cfg = M5.config();
+    cfg.internal_spk = true;
+    cfg.clear_display = true;
+    M5.begin(cfg);
+    M5.Display.setRotation(0);
+    M5.Display.setBrightness(190);
+    M5.Speaker.begin();
+    M5.Speaker.setVolume(140);
+    Serial.begin(115200);
+
+    hudInit();
+    hudBootMsg("WIFI SNIFFER");
+    radarSnifferStart();
+
+    g_fpsT0 = millis(); g_lastInput = millis();
+    g_view = RV_SPLASH; g_splashUntil = millis() + 2000;
+}
+
+void loop() {
+    M5.update();
+    pollInput();
+    if (!g_paused) { radarServiceRx(); radarHop(); }   // pause = gel de la capture
+    appUpdate();
+    hudRender();            // ecran TOUJOURS allume (pas de mise en veille)
+}
