@@ -105,6 +105,7 @@ void radarHeader(const char* view) {
          "CH %02d %s   %lu f/s", g_channel, g_chanLock ? "LOCK" : "hop", (unsigned long)g_fps);
     if (g_paused) txtf(&fonts::Font2, C_AMBER, CX, 40, middle_center, "|| PAUSED   dev:%d   atk:%lu", g_orderCount, (unsigned long)g_attackCount);
     else          txtf(&fonts::Font2, C_TXTDIM, CX, 40, middle_center, "%s   dev:%d   atk:%lu", view, g_orderCount, (unsigned long)g_attackCount);
+    if (g_pcapStream) txt(&fonts::Font0, C_RED, CX, 54, middle_center, "REC pcap -> USB (Wireshark)");
 }
 
 // ───────────────────────── SPLASH ─────────────────────────────────────

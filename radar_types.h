@@ -22,6 +22,16 @@ struct RadarFrame {
     uint8_t  raw[RF_RAW];// debut de trame pour parse differe
 };
 
+// trame complete pour le flux pcap vers Wireshark (mode stream USB-CDC)
+#define PCAP_CAP 512     // couvre les beacons/probe-resp entiers (data frames tronquees, ok)
+struct PcapFrame {
+    uint16_t caplen;     // octets copies (<= PCAP_CAP)
+    uint16_t origlen;    // longueur reelle de la trame
+    int8_t   rssi;
+    uint8_t  channel;
+    uint8_t  data[PCAP_CAP];
+};
+
 // appareil suivi (blip)
 struct RadarDev {
     uint8_t  mac[6];

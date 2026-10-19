@@ -13,3 +13,17 @@ Strictly passive, no transmit.
 
 ## Build
 Arduino with M5Unified and M5GFX. Board M5Stack StampS3, 16MB flash, partition `app3M_fat9M_16MB`, OPI PSRAM.
+
+## Live capture in Wireshark
+
+The firmware can stream every captured frame to Wireshark in real time over its USB serial, as a pcap stream with a radiotap header (RSSI and channel), while the radar keeps running and hopping. It uses the extcap in `tools/dragonradar-extcap.py` (Python standard library only, no pyserial).
+
+```
+chmod +x tools/dragonradar-extcap.py
+mkdir -p ~/.config/wireshark/extcap
+ln -s "$PWD/tools/dragonradar-extcap.py" ~/.config/wireshark/extcap/
+```
+
+Open Wireshark, pick "DragonRadar WiFi sniffer", set the serial port (default `/dev/ttyACM0`) in its options, and start. The extcap sends `S` to begin the stream and `X` to stop, so nothing else should hold the port. Frames appear live with full 802.11 dissection; a "REC pcap" marker shows on the watch while streaming.
+
+Notes: the per frame capture is truncated to 512 bytes (full management frames, data payloads clipped). While streaming, do not print text on the same serial, and disable the stream before reflashing.

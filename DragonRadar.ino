@@ -27,8 +27,11 @@ static const float DEG2RAD = 0.017453292f, RAD2DEG = 57.29578f;
 
 // ───────────────────────── etat global ────────────────────────────────
 static QueueHandle_t radar_queue = nullptr;
+static QueueHandle_t pcap_queue  = nullptr;        // trames completes pour le flux Wireshark
 static SemaphoreHandle_t g_devMux = nullptr;       // protege g_dev/g_order (capture core0 <-> rendu core1)
 volatile bool g_beepPending = false;               // bip demande par la tache capture, joue cote loop
+volatile bool g_pcapStream = false;                // mode flux pcap USB-CDC (Wireshark) actif
+volatile bool g_pcapHdrSent = false;               // en-tete pcap global envoye
 RadarDev  g_dev[RADAR_MAX_DEV];
 int       g_devCount = 0;
 uint32_t  g_sub[3][16];            // compteurs par type/sous-type (granularite max)
@@ -112,6 +115,16 @@ void radar_sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t ptype) {
     uint16_t n = (len < RF_RAW) ? (uint16_t)len : RF_RAW;
     memcpy(f.raw, p, n); f.rawLen = n;
     if (xQueueSend(radar_queue, &f, 0) != pdTRUE) g_dropped++;   // file pleine -> comptabilise
+
+    // flux Wireshark : trame complete (tronquee a PCAP_CAP) vers la file pcap
+    if (g_pcapStream && pcap_queue) {
+        PcapFrame pf;
+        pf.origlen = (uint16_t)len;
+        pf.caplen  = (len < PCAP_CAP) ? (uint16_t)len : PCAP_CAP;
+        pf.rssi = pkt->rx_ctrl.rssi; pf.channel = pkt->rx_ctrl.channel;
+        memcpy(pf.data, p, pf.caplen);
+        xQueueSend(pcap_queue, &pf, 0);   // drop silencieux si pleine
+    }
 }
 
 uint32_t macHash(const uint8_t* m) {
@@ -202,6 +215,44 @@ void radarCaptureTask(void* arg) {
     }
 }
 
+// ───────────────────────── flux pcap -> Wireshark (USB-CDC) ───────────
+static inline void le16(uint8_t* b, uint16_t v) { b[0]=v; b[1]=v>>8; }
+static inline void le32(uint8_t* b, uint32_t v) { b[0]=v; b[1]=v>>8; b[2]=v>>16; b[3]=v>>24; }
+void pcapSendGlobalHeader() {   // en-tete pcap global, linktype 127 = radiotap
+    uint8_t gh[24];
+    le32(gh+0, 0xa1b2c3d4); le16(gh+4, 2); le16(gh+6, 4);
+    le32(gh+8, 0); le32(gh+12, 0); le32(gh+16, PCAP_CAP + 13); le32(gh+20, 127);
+    Serial.write(gh, 24);
+}
+void pcapWriteRecord(const PcapFrame& pf) {
+    uint32_t ms = millis();
+    uint8_t h[16 + 13];
+    le32(h+0, ms/1000); le32(h+4, (ms%1000)*1000);
+    le32(h+8, 13 + pf.caplen); le32(h+12, 13 + pf.origlen);
+    uint8_t* rt = h + 16;                 // radiotap 13o : Channel + dBm antenna signal
+    rt[0]=0; rt[1]=0; le16(rt+2, 13); le32(rt+4, 0x28);
+    uint16_t ch = pf.channel >= 1 ? pf.channel : 1;
+    le16(rt+8, 2412 + (ch-1)*5); le16(rt+10, 0x0080);
+    rt[12] = (uint8_t)pf.rssi;
+    Serial.write(h, sizeof(h));
+    Serial.write(pf.data, pf.caplen);
+}
+void pcapWriterTask(void* arg) {
+    PcapFrame pf;
+    for (;;) {
+        if (!g_pcapStream || !pcap_queue) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
+        if (!g_pcapHdrSent) { pcapSendGlobalHeader(); g_pcapHdrSent = true; }
+        if (xQueueReceive(pcap_queue, &pf, pdMS_TO_TICKS(100)) == pdTRUE) pcapWriteRecord(pf);
+    }
+}
+void pcapPollCmd() {   // commandes de l'extcap : 'S' start, 'X' stop
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == 'S') { g_pcapHdrSent = false; g_pcapStream = true; }
+        else if (c == 'X') { g_pcapStream = false; }
+    }
+}
+
 // ───────────────────────── canaux ─────────────────────────────────────
 // planning pondere : 1/6/11 (ou vivent la plupart des APs 2.4GHz) visites ~3x
 // plus souvent que les canaux chevauchants.
@@ -233,20 +284,6 @@ void radarSetFilter() {   // applique le masque promiscuous selon g_ctrlCapture
 void radarSnifferStart() {
     WiFi.mode(WIFI_MODE_STA);
     WiFi.disconnect();
-    // re-init du driver avec des buffers RX gonfles (anti-drop en amont du callback)
-    esp_wifi_stop();
-    esp_wifi_deinit();
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    cfg.static_rx_buf_num  = 16;   // defaut 10
-    cfg.dynamic_rx_buf_num = 64;   // defaut 32
-    cfg.rx_ba_win          = 16;
-    if (esp_wifi_init(&cfg) != ESP_OK) {          // pas assez de RAM -> conf par defaut
-        wifi_init_config_t d = WIFI_INIT_CONFIG_DEFAULT();
-        esp_wifi_init(&d);
-    }
-    esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_wifi_start();
     esp_wifi_set_promiscuous(false);
     radar_queue = xQueueCreate(256, sizeof(RadarFrame));
     if (!radar_queue) { g_snifferOk = false; Serial.println("[RADAR] xQueueCreate FAIL"); return; }  // visible au lieu de 'canal muet'
@@ -402,6 +439,8 @@ void setup() {
     radarSnifferStart();
     g_devMux = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(radarCaptureTask, "radarCap", 4096, nullptr, 2, nullptr, 0);  // core 0
+    pcap_queue = xQueueCreate(48, sizeof(PcapFrame));
+    xTaskCreatePinnedToCore(pcapWriterTask, "pcapWr", 4096, nullptr, 1, nullptr, 0);       // core 0
 
     g_fpsT0 = millis(); g_lastInput = millis();
     g_view = RV_SPLASH; g_splashUntil = millis() + 2000;
@@ -409,6 +448,7 @@ void setup() {
 
 void loop() {
     M5.update();
+    pcapPollCmd();                             // commandes extcap (S/X)
     pollInput();
     if (!g_paused) radarHop();                 // capture = tache core0 ; hop reste cote loop
     if (g_beepPending) { g_beepPending = false; M5.Speaker.tone(2000, 60); }
