@@ -18,6 +18,7 @@ struct RadarFrame {
     uint8_t  src[6];     // addr2 (emetteur reel) quand hasSrc
     bool     hasTarget;  // frame d'attaque : addr1 = cible
     uint8_t  target[6];
+    uint8_t  enc;        // chiffrement (beacon/probe-resp) calcule sur la trame COMPLETE : 0=? 1=open 2=WEP 3=WPA 4=RSN
     uint16_t rawLen;     // octets valides dans raw
     uint8_t  raw[RF_RAW];// debut de trame pour parse differe
 };

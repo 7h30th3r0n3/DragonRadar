@@ -124,6 +124,24 @@ void radar_sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t ptype) {
     bool hasTA = !(type == 1 && (sub == 12 || sub == 13));
     if (hasTA && len >= 16) { memcpy(f.src, p + 10, 6); f.hasSrc = true; }
     if (radarIsAttack(type, sub) && len >= 10) { memcpy(f.target, p + 4, 6); f.hasTarget = true; }
+    // chiffrement : scanne la liste d'IE COMPLETE (le RSN tag 48 est souvent au-dela
+    // de RF_RAW=96o -> ne peut pas etre vu depuis le slice differe). beacon/probe-resp.
+    if (type == 0 && (sub == 8 || sub == 5) && len >= 36) {
+        int scan = (len >= 4) ? len - 4 : len;   // ignore le FCS final
+        uint8_t enc = 0;
+        bool priv = (p[34] & 0x10);               // capability info : bit Privacy
+        int i = 36;
+        while (i + 2 <= scan) {
+            uint8_t tag = p[i], tl = p[i + 1];
+            if (i + 2 + tl > scan) break;
+            if (tag == 48) { enc = 4; }            // RSN -> WPA2/WPA3
+            else if (tag == 221 && tl >= 4 && enc < 4 &&
+                     p[i+2]==0x00 && p[i+3]==0x50 && p[i+4]==0xF2 && p[i+5]==0x01) enc = 3;  // WPA
+            i += 2 + tl;
+        }
+        if (enc == 0) enc = priv ? 2 : 1;          // Privacy sans RSN/WPA -> WEP ; sinon Open
+        f.enc = enc;
+    }
     // copie brute d'un debut de trame : parse (SSID/EAPOL) differe cote loop
     uint16_t n = (len < RF_RAW) ? (uint16_t)len : RF_RAW;
     memcpy(f.raw, p, n); f.rawLen = n;
@@ -190,9 +208,8 @@ void radarProcess(const RadarFrame& f) {
     dev.active = true;
     // ---- parse differe sur le slice brut ----
     const uint8_t* p = f.raw; int len = f.rawLen;
-    if (f.type == 0 && (f.subtype == 8 || f.subtype == 5)) {   // SSID : beacon/probe-resp
-        uint8_t enc = 0;
-        bool priv = (len >= 35) && (p[34] & 0x10);   // capability info, bit Privacy
+    if (f.enc) dev.enc = f.enc;   // chiffrement calcule dans le callback (trame complete)
+    if (f.type == 0 && (f.subtype == 8 || f.subtype == 5)) {   // SSID + canal : depuis le slice (IE precoces)
         int i = 36;
         while (i + 2 <= len) {
             uint8_t tag = p[i], tl = p[i + 1];
@@ -203,16 +220,9 @@ void radarProcess(const RadarFrame& f) {
             } else if (tag == 3 && tl >= 1) {   // DS Param Set : vrai canal de l'AP
                 uint8_t apc = p[i + 2];
                 if (apc >= 1 && apc <= 14) dev.apChannel = apc;
-            } else if (tag == 48) {             // RSN -> WPA2/WPA3
-                enc = 4;
-            } else if (tag == 221 && tl >= 4 && enc < 4 &&
-                       p[i+2]==0x00 && p[i+3]==0x50 && p[i+4]==0xF2 && p[i+5]==0x01) {
-                enc = 3;                        // WPA (vendor OUI 00:50:F2 type 1)
             }
-            i += 2 + tl;   // on continue : DS Param (tag 3) / RSN (48) viennent apres le SSID
+            i += 2 + tl;   // on continue : le DS Param (tag 3) vient apres le SSID
         }
-        if (enc == 0) enc = priv ? 2 : 1;       // Privacy sans RSN/WPA -> WEP ; sinon Open
-        dev.enc = enc;
     }
     if (f.type == 2) {   // data non protege : LLC/SNAP + EAPOL (88 8E)
         uint16_t fc = p[0] | (p[1] << 8);
