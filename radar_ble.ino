@@ -18,8 +18,6 @@
 #include <BLEAdvertisedDevice.h>
 
 static BLEScan*     g_bleScan = nullptr;
-static TaskHandle_t g_bleTask = nullptr;
-static volatile bool g_bleRun = false, g_bleTaskDone = false;
 
 // ── table des devices BLE ──────────────────────────────────────────────────
 int bleFindDev(const uint8_t* addr) {
@@ -95,14 +93,10 @@ class BleCb : public BLEAdvertisedDeviceCallbacks {
     }
 };
 
-static void bleScanTask(void*) {
-    while (g_bleRun) {
-        if (g_bleScan) { g_bleScan->start(3, false); g_bleScan->clearResults(); }
-        else vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    g_bleTaskDone = true;
-    vTaskDelete(nullptr);
-}
+// Scan PASSIF CONTINU, pilote par callback (pas de tache dediee -> aucune course
+// entre un start() bloquant et le deinit, qui faisait planter la bascule).
+// Instance unique de callback (pas de 'new' a chaque entree -> pas de fuite).
+static BleCb g_bleCb;
 
 void bleStart() {
     if (g_bleMux) xSemaphoreTake(g_bleMux, portMAX_DELAY);
@@ -110,42 +104,45 @@ void bleStart() {
     if (g_bleMux) xSemaphoreGive(g_bleMux);
     g_bleAdvTotal = 0; g_bleFps = 0; g_bleFpsWin = 0;
 
-    BLEDevice::init("");
+    if (!BLEDevice::getInitialized()) BLEDevice::init("");
     g_bleScan = BLEDevice::getScan();
-    g_bleScan->setAdvertisedDeviceCallbacks(new BleCb(), true);   // wantDuplicates : revoir les repeats
-    g_bleScan->setActiveScan(false);                              // PASSIF : aucune emission
+    g_bleScan->setAdvertisedDeviceCallbacks(&g_bleCb, true);      // wantDuplicates : revoir les repeats
+    g_bleScan->setActiveScan(false);                             // PASSIF : aucune emission (pas de scan request)
     g_bleScan->setInterval(100);
-    g_bleScan->setWindow(99);                                     // ~100% du temps en ecoute
-
-    g_bleTaskDone = false; g_bleRun = true;
-    xTaskCreatePinnedToCore(bleScanTask, "bleScan", 4096, nullptr, 2, &g_bleTask, 0);
+    g_bleScan->setWindow(99);                                    // ~100% du temps en ecoute
+    g_bleScan->start(0, nullptr, false);                        // duree 0 = continu, non bloquant
 }
 
 void bleStop() {
-    g_bleRun = false;
-    if (g_bleScan) g_bleScan->stop();
-    uint32_t t0 = millis();
-    while (!g_bleTaskDone && millis() - t0 < 1500) vTaskDelay(pdMS_TO_TICKS(20));
-    g_bleTask = nullptr;
-    BLEDevice::deinit(true);   // libere le controleur BT avant de rendre la radio au WiFi
+    if (g_bleScan) { g_bleScan->stop(); g_bleScan->clearResults(); }
+    // deinit(false) : garde la RAM du controleur BT -> re-init propre au prochain passage
+    if (BLEDevice::getInitialized()) BLEDevice::deinit(false);
     g_bleScan = nullptr;
 }
 
 // ── bascule de mode (radio unique) ─────────────────────────────────────────
+// re-entrance protegee : la bascule bloque ~1s, ne pas la relancer en plein milieu
+static volatile bool g_switching = false;
 void enterBle() {
+    if (g_switching) return; g_switching = true;
+    g_pcapStream = false;                // tout flux WiFi en cours s'arrete sur la bascule
     esp_wifi_set_promiscuous(false);
     WiFi.mode(WIFI_OFF);                 // coupe le WiFi : la radio passe au BLE
-    g_pcapStream = false;                // tout flux WiFi en cours s'arrete sur la bascule
-    g_mode = MODE_BLE;
+    vTaskDelay(pdMS_TO_TICKS(60));       // laisse la radio se liberer
     g_pcapLink = 256;
     bleStart();
+    g_mode = MODE_BLE;
+    g_switching = false;
 }
 void exitBle() {
-    bleStop();
+    if (g_switching) return; g_switching = true;
     g_pcapStream = false;
-    g_mode = MODE_WIFI;
+    bleStop();
+    vTaskDelay(pdMS_TO_TICKS(60));
     g_pcapLink = 127;
     radarSnifferStart();                 // relance le WiFi promiscuous (file conservee)
+    g_mode = MODE_WIFI;
+    g_switching = false;
 }
 void syncMode() {
     bool wantBle = (g_view == RV_BLE);
