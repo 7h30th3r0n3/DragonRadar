@@ -8,7 +8,7 @@
 // slice brut (RF_RAW octets) ; tout le parsing (SSID/EAPOL/hidden) se fait cote
 // loop dans radarProcess, pour que le callback bloque le moins possible la tache
 // WiFi (sinon le driver drope en amont).
-#define RF_RAW 80
+#define RF_RAW 96   // >= offset du DS Param Set (tag 3) meme avec SSID 32 car + rates
 struct RadarFrame {
     int8_t   rssi;
     uint8_t  channel;
@@ -37,7 +37,8 @@ struct RadarDev {
     uint8_t  mac[6];
     float    angle;          // deg, hash stable de la MAC
     float    rssi;           // lisse
-    uint8_t  channel;
+    uint8_t  channel;        // canal RX (ou la radio etait posee a la reception)
+    uint8_t  apChannel;      // vrai canal declare par l'AP (DS Param Set, 0 si inconnu)
     uint32_t last_seen;
     uint32_t frames;
     uint16_t fam[4];         // 0=mgmt 1=ctrl 2=data 3=attack

@@ -15,10 +15,18 @@
 #
 #  Stdlib only (no pyserial). The serial port is opened raw via termios.
 # ============================================================================
-import sys, os, argparse, signal, tty, termios
+import sys, os, argparse, signal, tty, termios, glob
 
 IFACE = "dragonradar"
 DISPLAY = "DragonRadar WiFi sniffer"
+
+def resolve_port(port):
+    # le port demande existe -> on le garde ; sinon on prend le 1er /dev/ttyACM*
+    # (le device re-enumere parfois ACM0->ACM1 apres un reflash)
+    if port and os.path.exists(port):
+        return port
+    cands = sorted(glob.glob("/dev/ttyACM*")) or sorted(glob.glob("/dev/ttyUSB*"))
+    return cands[0] if cands else port
 
 def cmd_interfaces():
     print("extcap {version=1.0}{help=DragonRadar passive 2.4GHz WiFi sniffer}")
@@ -56,6 +64,7 @@ def drain(fd, ms=250):
             return
 
 def cmd_capture(port, fifo):
+    port = resolve_port(port)
     ser = open_serial_raw(port)
 
     def stop(*_):

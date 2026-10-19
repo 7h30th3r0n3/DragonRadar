@@ -270,7 +270,11 @@ void drawDetail() {
     if (d.mac[0] & 0x02) txt(&fonts::Font2, C_AMBER, CX, y, middle_center, "(random / private MAC)");
     else txtf(&fonts::Font2, C_TXTDIM, CX, y, middle_center, "OUI %02X:%02X:%02X", d.mac[0], d.mac[1], d.mac[2]);
     y += lh;
-    txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "ch %d   %.0f dBm", d.channel, d.rssi); y += lh;
+    if (d.apChannel && d.apChannel != d.channel)
+        txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "ch %d (rx %d)   %.0f dBm", d.apChannel, d.channel, d.rssi);
+    else
+        txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "ch %d   %.0f dBm", d.apChannel ? d.apChannel : d.channel, d.rssi);
+    y += lh;
     txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "last: %s", radarSubName(d.lastType, d.lastSub)); y += lh;
     txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "mgmt %u  ctrl %u  data %u", d.fam[0], d.fam[1], d.fam[2]); y += lh;
     if (d.hidden || d.eapol) { txtf(&fonts::Font2, C_AMBER, CX, y, middle_center, "%s%s", d.hidden ? "[hidden] " : "", d.eapol ? "[EAPOL]" : ""); y += lh; }
@@ -280,7 +284,7 @@ void drawDetail() {
              d.target[0],d.target[1],d.target[2],d.target[3],d.target[4],d.target[5]); y += lh; }
     }
     txtf(&fonts::Font2, C_TXTDIM, CX, y, middle_center, "total %lu   seen %lus", (unsigned long)d.frames, (millis() - d.last_seen)/1000);
-    footer("updn:dev  PWR:back");
+    footer("B:lock ch  updn:dev  PWR:back");
 }
 
 // barres RSSI

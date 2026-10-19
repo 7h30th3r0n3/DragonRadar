@@ -182,12 +182,14 @@ void radarProcess(const RadarFrame& f) {
         while (i + 2 <= len) {
             uint8_t tag = p[i], tl = p[i + 1];
             if (i + 2 + tl > len) break;
-            if (tag == 0) {
+            if (tag == 0) {   // SSID
                 if (tl == 0) dev.hidden = true;
                 else { uint8_t k = tl > 32 ? 32 : tl; memcpy(dev.ssid, p + i + 2, k); dev.ssid[k] = 0; }
-                break;
+            } else if (tag == 3 && tl >= 1) {   // DS Param Set : vrai canal de l'AP
+                uint8_t apc = p[i + 2];
+                if (apc >= 1 && apc <= 14) dev.apChannel = apc;
             }
-            i += 2 + tl;
+            i += 2 + tl;   // on continue : le DS Param (tag 3) vient apres le SSID
         }
     }
     if (f.type == 2) {   // data non protege : LLC/SNAP + EAPOL (88 8E)
@@ -368,6 +370,16 @@ void chanStep(int dir) {
     g_chanLock = true;                          // selectionner un canal = se verrouiller dessus
     esp_wifi_set_channel(g_channel, WIFI_SECOND_CHAN_NONE);
 }
+// verrouille sur le VRAI canal du device selectionne (DS Param si connu, sinon RX)
+void lockToDev() {
+    if (g_orderCount == 0) return;
+    RadarDev& d = g_dev[g_order[g_sel]];
+    uint8_t c = d.apChannel ? d.apChannel : d.channel;
+    if (c >= CHAN_MIN && c <= CHAN_MAX) {
+        g_channel = c; g_chanLock = true;
+        esp_wifi_set_channel(g_channel, WIFI_SECOND_CHAN_NONE);
+    }
+}
 void appUpdate() {
     // rebuild de l'ordre au plus 1x/40ms (sort O(n^2)) ; selection ancree sur la MAC
     static uint32_t lastOrder = 0; uint32_t now = millis();
@@ -418,6 +430,7 @@ void appUpdate() {
         break;
     case RV_DETAIL:
         if (g_actBack) g_view = g_prevView;
+        if (g_actSelect) lockToDev();   // BtnB : se verrouiller sur le vrai canal de cette AP
         // navigation = re-ancre le detail ; sans input, l'identite reste figee (device "perdu" si il expire)
         if (g_actNext || g_actDown) { cycleSel(+1); if (g_orderCount > 0) memcpy(g_detailMac, g_dev[g_order[g_sel]].mac, 6); }
         if (g_actUp)                { cycleSel(-1); if (g_orderCount > 0) memcpy(g_detailMac, g_dev[g_order[g_sel]].mac, 6); }
