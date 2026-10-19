@@ -19,6 +19,8 @@ import sys, os, argparse, signal, tty, termios, glob
 
 IFACE = "dragonradar"
 DISPLAY = "DragonRadar WiFi sniffer"
+IFACE_BLE = "dragonradar-ble"
+DISPLAY_BLE = "DragonRadar BLE sniffer"
 
 def resolve_port(port):
     # le port demande existe -> on le garde ; sinon on prend le 1er /dev/ttyACM*
@@ -29,11 +31,15 @@ def resolve_port(port):
     return cands[0] if cands else port
 
 def cmd_interfaces():
-    print("extcap {version=1.0}{help=DragonRadar passive 2.4GHz WiFi sniffer}")
+    print("extcap {version=1.1}{help=DragonRadar passive 2.4GHz sniffer (WiFi + BLE)}")
     print("interface {value=%s}{display=%s}" % (IFACE, DISPLAY))
+    print("interface {value=%s}{display=%s}" % (IFACE_BLE, DISPLAY_BLE))
 
-def cmd_dlts():
-    print("dlt {number=127}{name=IEEE802_11_RADIOTAP}{display=802.11 plus radiotap}")
+def cmd_dlts(iface):
+    if iface == IFACE_BLE:
+        print("dlt {number=256}{name=BLUETOOTH_LE_LL_WITH_PHDR}{display=Bluetooth LE LL plus pseudo-header}")
+    else:
+        print("dlt {number=127}{name=IEEE802_11_RADIOTAP}{display=802.11 plus radiotap}")
 
 def cmd_config():
     print("arg {number=0}{call=--port}{display=Serial port}{type=string}"
@@ -63,9 +69,10 @@ def drain(fd, ms=250):
         except OSError:
             return
 
-def cmd_capture(port, fifo):
+def cmd_capture(port, fifo, iface):
     port = resolve_port(port)
     ser = open_serial_raw(port)
+    mode = b'B' if iface == IFACE_BLE else b'W'   # force le mode radio correspondant
 
     def stop(*_):
         try: os.write(ser, b'X')
@@ -76,10 +83,10 @@ def cmd_capture(port, fifo):
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    # clean start: stop any prior stream, flush, then request a fresh stream
-    try: os.write(ser, b'X')
+    # clean start: stop any prior stream, select the radio mode, flush, fresh stream
+    try: os.write(ser, b'X' + mode)
     except Exception: pass
-    drain(ser, 250)
+    drain(ser, 400)                       # laisse le temps de basculer WiFi<->BLE
 
     out = os.open(fifo, os.O_WRONLY)      # blocks until Wireshark opens the read end
 
@@ -117,13 +124,13 @@ def main():
     if args.extcap_interfaces:
         cmd_interfaces(); return
     if args.extcap_dlts:
-        cmd_dlts(); return
+        cmd_dlts(args.extcap_interface); return
     if args.extcap_config:
         cmd_config(); return
     if args.capture:
         if not args.fifo:
             sys.stderr.write("no --fifo given\n"); sys.exit(1)
-        cmd_capture(args.port, args.fifo); return
+        cmd_capture(args.port, args.fifo, args.extcap_interface); return
     # no recognized command
     cmd_interfaces()
 

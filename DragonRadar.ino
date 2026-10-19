@@ -51,6 +51,15 @@ bool      g_paused = false;                        // gel de la capture pour ins
 bool      g_ctrlCapture = false;                   // capturer les trames control (ACK/CTS) : OFF = + de debit utile
 volatile bool g_dropEncData = true;                // declutter ON par defaut : jette les data chiffrees (QoS), garde EAPOL/mgmt/beacons (toggle BtnA-hold dans CHANS)
 
+// ─── mode BLE (radio unique : WiFi promiscuous OU scan BLE, jamais les deux) ───
+volatile RadarMode g_mode = MODE_WIFI;
+volatile uint16_t  g_pcapLink = 127;               // linktype du flux pcap courant : 127=radiotap(WiFi) 256=BLE-LL-PHDR
+BleDev    g_ble[BLE_MAX_DEV];
+int       g_bleCount = 0;
+SemaphoreHandle_t g_bleMux = nullptr;
+uint32_t  g_bleAdvTotal = 0;
+uint32_t  g_bleFps = 0, g_bleFpsWin = 0;           // advertisements/s
+
 // vues / input
 RView g_view = RV_SPLASH, g_prevView = RV_RADAR;
 int   g_sel = 0;          // position dans g_order (ancree sur une MAC, voir selRecover)
@@ -255,16 +264,29 @@ void radarCaptureTask(void* arg) {
 // ───────────────────────── flux pcap -> Wireshark (USB-CDC) ───────────
 static inline void le16(uint8_t* b, uint16_t v) { b[0]=v; b[1]=v>>8; }
 static inline void le32(uint8_t* b, uint32_t v) { b[0]=v; b[1]=v>>8; b[2]=v>>16; b[3]=v>>24; }
-void pcapSendGlobalHeader() {   // en-tete pcap global, linktype 127 = radiotap
+void pcapSendGlobalHeader() {   // en-tete pcap global ; linktype selon le mode (127 radiotap / 256 BLE-LL-PHDR)
     uint8_t gh[24];
     le32(gh+0, 0xa1b2c3d4); le16(gh+4, 2); le16(gh+6, 4);
-    le32(gh+8, 0); le32(gh+12, 0); le32(gh+16, PCAP_CAP + 13); le32(gh+20, 127);
+    le32(gh+8, 0); le32(gh+12, 0); le32(gh+16, PCAP_CAP + 13); le32(gh+20, g_pcapLink);
     Serial.write(gh, 24);
 }
 void pcapWriteRecord(const PcapFrame& pf) {
     uint32_t ms = millis();
     static uint8_t buf[16 + 13 + PCAP_CAP];   // 1 seul Serial.write : moins de transactions USB-CDC
     le32(buf+0, ms/1000); le32(buf+4, (ms%1000)*1000);
+    if (g_pcapLink == 256) {              // BLE : pseudo-entete 10o (LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR)
+        uint8_t* ph = buf + 16;
+        ph[0] = pf.channel;               // canal RF (37/38/39 pour l'advertising)
+        ph[1] = (uint8_t)pf.rssi;         // signal dBm
+        ph[2] = 0;                        // bruit (inconnu)
+        ph[3] = 0;                        // access-address offenses
+        le32(ph+4, 0x8E89BED6);           // reference access address (advertising)
+        le16(ph+8, 0x0013);               // flags : dewhitened + sigpower valid + ref-AA valid
+        le32(buf+8, 10 + pf.caplen); le32(buf+12, 10 + pf.origlen);
+        memcpy(buf + 26, pf.data, pf.caplen);
+        Serial.write(buf, 26 + pf.caplen);
+        return;
+    }
     le32(buf+8, 13 + pf.caplen); le32(buf+12, 13 + pf.origlen);
     uint8_t* rt = buf + 16;               // radiotap 13o : Channel + dBm antenna signal
     rt[0]=0; rt[1]=0; le16(rt+2, 13); le32(rt+4, 0x28);
@@ -282,11 +304,13 @@ void pcapWriterTask(void* arg) {
         if (xQueueReceive(pcap_queue, &pf, pdMS_TO_TICKS(100)) == pdTRUE) pcapWriteRecord(pf);
     }
 }
-void pcapPollCmd() {   // commandes de l'extcap : 'S' start, 'X' stop
+void pcapPollCmd() {   // commandes de l'extcap : S start, X stop, W=mode WiFi, B=mode BLE
     while (Serial.available()) {
         int c = Serial.read();
-        if (c == 'S') { g_pcapHdrSent = false; g_pcapStream = true; }
+        if (c == 'S') { if (pcap_queue) xQueueReset(pcap_queue); g_pcapHdrSent = false; g_pcapStream = true; }
         else if (c == 'X') { g_pcapStream = false; }
+        else if (c == 'W') { g_view = RV_RADAR; }   // force WiFi : la synchro de mode suit la vue
+        else if (c == 'B') { g_view = RV_BLE; }     // force BLE
     }
 }
 
@@ -324,7 +348,7 @@ void radarSnifferStart() {
     WiFi.mode(WIFI_MODE_STA);
     WiFi.disconnect();
     esp_wifi_set_promiscuous(false);
-    radar_queue = xQueueCreate(256, sizeof(RadarFrame));
+    if (!radar_queue) radar_queue = xQueueCreate(256, sizeof(RadarFrame));   // garde la file au retour du mode BLE
     if (!radar_queue) { g_snifferOk = false; Serial.println("[RADAR] xQueueCreate FAIL"); return; }  // visible au lieu de 'canal muet'
     radarSetFilter();
     esp_wifi_set_promiscuous_rx_cb(radar_sniffer_cb);
@@ -421,9 +445,10 @@ uint8_t busiestChannel() {
     return best;
 }
 void appUpdate() {
-    // rebuild de l'ordre au plus 1x/40ms (sort O(n^2)) ; selection ancree sur la MAC
+    syncMode();   // la vue BLE pilote la radio (bascule WiFi<->BLE si besoin)
+    // rebuild de l'ordre au plus 1x/40ms (sort O(n^2)) ; selection ancree sur la MAC (WiFi only)
     static uint32_t lastOrder = 0; uint32_t now = millis();
-    if (!g_paused && now - lastOrder >= 40) {
+    if (g_mode == MODE_WIFI && !g_paused && now - lastOrder >= 40) {
         if (g_devMux) xSemaphoreTake(g_devMux, portMAX_DELAY);
         rebuildOrder(); selRecover();
         if (g_devMux) xSemaphoreGive(g_devMux);
@@ -449,7 +474,7 @@ void appUpdate() {
         if (g_chanLock) { if (g_actUp) chanStep(+1); if (g_actDown) chanStep(-1); }
         else            { if (g_actDown) cycleSel(+1); if (g_actUp) cycleSel(-1); }
         if (g_actRight) g_view = RV_TYPES;
-        if (g_actLeft)  g_view = RV_CHANS;
+        if (g_actLeft)  g_view = RV_BLE;
         if (g_actSelect) openDetail(RV_RADAR);
         if (g_tapX >= 0) { int oi = radarHitTest(g_tapX, g_tapY); if (oi >= 0) { g_sel = oi; selAnchor(); openDetail(RV_RADAR); } }
         break;
@@ -467,7 +492,7 @@ void appUpdate() {
         if (g_actBack)  g_view = RV_RADAR;
         break;
     case RV_CHANS:
-        if (g_actRight) g_view = RV_RADAR;
+        if (g_actRight) g_view = RV_BLE;
         if (g_actLeft)  g_view = RV_LIST;
         if (g_actBack)  g_view = RV_RADAR;
         if (g_actDown)  { g_minRssi -= 5; if (g_minRssi < -99) g_minRssi = -99; }  // montre plus faible
@@ -475,6 +500,11 @@ void appUpdate() {
         if (g_actSelect || g_tapX >= 0) g_paused = !g_paused;
         if (g_actNext)  { g_ctrlCapture = !g_ctrlCapture; radarSetFilter(); }       // BtnA : capture control on/off
         if (g_actAux)   { g_dropEncData = !g_dropEncData; }                          // BtnA-hold : jeter data chiffree
+        break;
+    case RV_BLE:   // scan BLE passif (la radio est passee en BLE via syncMode)
+        if (g_actRight) g_view = RV_RADAR;
+        if (g_actLeft)  g_view = RV_CHANS;
+        if (g_actBack)  g_view = RV_RADAR;
         break;
     case RV_DETAIL:
         if (g_actBack) g_view = g_prevView;
@@ -503,6 +533,7 @@ void setup() {
     hudBootMsg("WIFI SNIFFER");
     radarSnifferStart();
     g_devMux = xSemaphoreCreateMutex();
+    g_bleMux = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(radarCaptureTask, "radarCap", 4096, nullptr, 2, nullptr, 0);  // core 0
     pcap_queue = xQueueCreate(64, sizeof(PcapFrame));   // absorbe mieux les rafales (drop-enc reduit le debit)
     xTaskCreatePinnedToCore(pcapWriterTask, "pcapWr", 4096, nullptr, 1, nullptr, 0);       // core 0
@@ -513,9 +544,9 @@ void setup() {
 
 void loop() {
     M5.update();
-    pcapPollCmd();                             // commandes extcap (S/X)
+    pcapPollCmd();                             // commandes extcap (S/X/W/B)
     pollInput();
-    if (!g_paused) radarHop();                 // capture = tache core0 ; hop reste cote loop
+    if (g_mode == MODE_WIFI && !g_paused) radarHop();   // hop WiFi uniquement ; en BLE le scan tourne en tache
     if (g_beepPending) { g_beepPending = false; M5.Speaker.tone(2000, 60); }
     appUpdate();
     hudRender();            // ecran TOUJOURS allume (pas de mise en veille)

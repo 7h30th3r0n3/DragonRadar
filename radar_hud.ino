@@ -347,6 +347,78 @@ void drawChans() {
     footer(g_paused ? "updn:RSSI B:resume A:ctrl Ah:enc" : "updn:RSSI B:pause A:ctrl Ah:enc");
 }
 
+// ───────────────────────── BLE (scan passif) ──────────────────────────
+// quelques company IDs frequents (Bluetooth SIG) -> nom court, sinon hex
+const char* bleCompany(uint16_t c) {
+    switch (c) {
+        case 0x004C: return "Apple";
+        case 0x0075: return "Samsung";
+        case 0x0006: return "Microsoft";
+        case 0x00E0: return "Google";
+        case 0x0087: return "Garmin";
+        case 0x0157: return "Huawei";
+        case 0x038F: return "Xiaomi";
+        case 0x0059: return "Nordic";
+        case 0x0499: return "Ruuvi";
+        case 0x0001: return "Ericsson";
+        case 0xFFFF: return "";
+        default:     return nullptr;
+    }
+}
+void drawBle() {
+    hudFrame();
+    const int rcx = 233, rcy = 244, R = 192;
+    for (int k = 1; k <= 4; k++) cv->drawCircle(rcx, rcy, R * k / 4, rgb(0, 60, 36));
+    cv->drawLine(rcx - R, rcy, rcx + R, rcy, rgb(0, 50, 30));
+    cv->drawLine(rcx, rcy - R, rcx, rcy + R, rgb(0, 50, 30));
+
+    // en-tete : mode BLE + advertissements/s + devices
+    txt(&fonts::Font2, C_WHITE, CX, 22, middle_center, "BLE SCAN (passif)");
+    txtf(&fonts::Font2, C_TXTDIM, CX, 40, middle_center, "dev:%d   %lu adv/s", g_bleCount, (unsigned long)g_bleFps);
+    if (g_pcapStream) txtf(&fonts::Font0, C_RED, CX, 54, middle_center, "REC pcap -> USB  pcapdrop%lu", (unsigned long)g_pcapDropped);
+
+    // blips : cyan = adresse aleatoire (vie privee), vert = adresse publique
+    uint32_t now = millis();
+    if (g_bleMux) xSemaphoreTake(g_bleMux, portMAX_DELAY);
+    for (int i = 0; i < g_bleCount; i++) {
+        BleDev& d = g_ble[i];
+        if (!d.active) continue;
+        float age = (now - d.last_seen) / 1000.0f;
+        if (age > 12) continue;
+        float a = d.angle * DEG2RAD, frac = rssiToFrac(d.rssi);
+        int bx = rcx + (int)(sinf(a) * frac * R), by = rcy - (int)(cosf(a) * frac * R);
+        uint16_t col = d.randomAddr ? rgb(0,228,228) : rgb(0,255,120);
+        col = fadeCol(col, 1.0f - age / 14.0f);
+        cv->fillCircle(bx, by, 4, col);
+        if (d.company == 0x004C) cv->drawCircle(bx, by, 7, fadeCol(col, 0.6f));  // halo Apple (tres courant)
+    }
+    // les 3 plus forts, listes en bas (dans la corde)
+    int top[3] = {-1,-1,-1}; float best[3] = {-200,-200,-200};
+    for (int i = 0; i < g_bleCount; i++) {
+        if (!g_ble[i].active || now - g_ble[i].last_seen > 12000) continue;
+        for (int s = 0; s < 3; s++) if (g_ble[i].rssi > best[s]) {
+            for (int t = 2; t > s; t--) { best[t] = best[t-1]; top[t] = top[t-1]; }
+            best[s] = g_ble[i].rssi; top[s] = i; break;
+        }
+    }
+    int yy = 360;
+    for (int s = 0; s < 3; s++) {
+        if (top[s] < 0) break;
+        BleDev& d = g_ble[top[s]];
+        const char* cn = bleCompany(d.company);
+        char line[48];
+        const char* nm = d.haveName ? d.name : (cn && cn[0] ? cn : "");
+        if (nm[0]) snprintf(line, sizeof line, "%s  %.0fdBm", nm, d.rssi);
+        else if (d.company != 0xFFFF) snprintf(line, sizeof line, "id%04X  %.0fdBm", d.company, d.rssi);
+        else snprintf(line, sizeof line, "%02X:%02X:%02X  %.0fdBm", d.addr[0], d.addr[1], d.addr[2], d.rssi);
+        txt(&fonts::Font0, d.randomAddr ? rgb(0,228,228) : C_TXT, CX, yy, middle_center, clampName(line, 220, &fonts::Font0));
+        yy += 18;
+    }
+    if (g_bleMux) xSemaphoreGive(g_bleMux);
+
+    footer("<>vue  (cyan=random, vert=public)");
+}
+
 // ───────────────────────── init / render ──────────────────────────────
 void hudInit() {
     C_BG=rgb(2,8,4); C_GRN=rgb(0,255,120); C_GRN2=rgb(0,170,90); C_GRNDIM=rgb(0,90,54);
@@ -369,6 +441,7 @@ void hudRender() {
         case RV_TYPES:  drawTypes();  break;
         case RV_LIST:   drawList();   break;
         case RV_CHANS:  drawChans();  break;
+        case RV_BLE:    drawBle();    break;
         case RV_DETAIL: drawDetail(); break;
     }
     if (g_useSprite) g_spr.pushSprite(0, 0);

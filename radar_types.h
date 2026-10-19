@@ -54,7 +54,26 @@ struct RadarDev {
     uint8_t  target[6];
 };
 
-enum RView : uint8_t { RV_SPLASH, RV_RADAR, RV_TYPES, RV_LIST, RV_CHANS, RV_DETAIL };
+enum RView : uint8_t { RV_SPLASH, RV_RADAR, RV_TYPES, RV_LIST, RV_CHANS, RV_BLE, RV_DETAIL };
+
+// mode radio : WiFi promiscuous OU scan BLE (radio unique partagee -> jamais les deux)
+enum RadarMode : uint8_t { MODE_WIFI, MODE_BLE };
+
+// appareil BLE suivi (blip) ; scan passif d'advertisements
+#define BLE_MAX_DEV 48
+struct BleDev {
+    uint8_t  addr[6];        // ordre affichage (MSB first, comme esp_bd_addr_t)
+    uint8_t  addrType;       // esp_ble_addr_type_t : 0=public 1=random 2=rpa-pub 3=rpa-rand
+    float    angle;          // deg, hash stable de l'adresse
+    float    rssi;           // lisse
+    uint32_t last_seen;
+    uint32_t adv;            // nb d'advertisements vus
+    char     name[21];       // nom local (tronque)
+    uint16_t company;        // company ID (manufacturer data[0..1]), 0xFFFF si absent
+    bool     haveName;
+    bool     active;
+    bool     randomAddr;     // adresse aleatoire (vie privee)
+};
 
 // classe de blip (couleur + forme distinctes) ; dans le header -> auto-proto OK
 enum BlipCls : uint8_t { BC_BEACON, BC_PROBE, BC_DATA, BC_CTRL, BC_MGMT, BC_ATTACK };
