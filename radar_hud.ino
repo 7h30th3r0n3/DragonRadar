@@ -365,58 +365,69 @@ const char* bleCompany(uint16_t c) {
         default:     return nullptr;
     }
 }
+// libelle court d'un device BLE : nom, sinon company, sinon fin d'adresse
+static const char* bleLabel(const BleDev& d, char* buf, int n) {
+    if (d.haveName && d.name[0]) { strncpy(buf, d.name, n - 1); buf[n-1] = 0; return buf; }
+    const char* cn = bleCompany(d.company);
+    if (cn && cn[0]) { strncpy(buf, cn, n - 1); buf[n-1] = 0; return buf; }
+    if (d.company != 0xFFFF) snprintf(buf, n, "id%04X", d.company);
+    else snprintf(buf, n, "%02X%02X", d.addr[4], d.addr[5]);
+    return buf;
+}
 void drawBle() {
+    uint32_t now = millis();
     hudFrame();
     const int rcx = 233, rcy = 244, R = 192;
+
+    // anneaux + reticule
     for (int k = 1; k <= 4; k++) cv->drawCircle(rcx, rcy, R * k / 4, rgb(0, 60, 36));
     cv->drawLine(rcx - R, rcy, rcx + R, rcy, rgb(0, 50, 30));
     cv->drawLine(rcx, rcy - R, rcx, rcy + R, rgb(0, 50, 30));
 
-    // en-tete : mode BLE + advertissements/s + devices
-    txt(&fonts::Font2, C_WHITE, CX, 22, middle_center, "BLE SCAN (passif)");
+    // balayage tournant (trainee degradee, teinte cyan BLE)
+    float sw = (now % 2600) / 2600.0f * 360.0f;
+    for (int td = 0; td <= 70; td += 3) {
+        float a = (sw - td) * DEG2RAD;
+        uint8_t g = (uint8_t)(150 * (1.0f - td / 70.0f));
+        cv->drawLine(rcx, rcy, rcx + sinf(a) * R, rcy - cosf(a) * R, rgb(0, g, g));
+    }
+    float aLead = sw * DEG2RAD;
+    cv->drawWideLine(rcx, rcy, rcx + sinf(aLead) * R, rcy - cosf(aLead) * R, 2.2f, rgb(0,228,228));
+
+    // blips : cyan = adresse aleatoire (vie privee), vert = adresse publique
+    if (g_bleMux) xSemaphoreTake(g_bleMux, portMAX_DELAY);
+    int labeled = 0;
+    for (int i = 0; i < g_bleCount; i++) {
+        BleDev& d = g_ble[i];
+        if (!d.active || now - d.last_seen > 12000) continue;
+        float a = d.angle * DEG2RAD, frac = rssiToFrac(d.rssi);
+        int bx = rcx + (int)(sinf(a) * frac * R), by = rcy - (int)(cosf(a) * frac * R);
+        float delta = fmodf(sw - d.angle + 360.0f, 360.0f);     // depuis le passage du sweep
+        float inten = delta < 120.0f ? (1.0f - delta / 120.0f) : 0.0f;
+        float age = (float)(now - d.last_seen) / 12000.0f;
+        float fade = 1.0f - age * 0.75f; if (fade < 0.25f) fade = 0.25f;
+        uint16_t base = d.randomAddr ? rgb(0,228,228) : rgb(0,255,120);
+        uint16_t col = fadeCol(base, fade);
+        int rr = 3 + (int)(inten * 4);
+        cv->fillCircle(bx, by, rr, col);
+        if (inten > 0.5f) cv->drawCircle(bx, by, rr + 2, col);
+        if (d.company == 0x004C) cv->drawCircle(bx, by, rr + 4, fadeCol(base, 0.5f));  // halo Apple (tres courant)
+        // label (nom) quand balaye, declutter : max ~8 labels
+        if (inten > 0.5f && labeled < 8) {
+            char lb[22]; bleLabel(d, lb, sizeof lb);
+            txt(&fonts::Font0, col, bx, by + rr + 7, middle_center, clampName(lb, 90, &fonts::Font0));
+            labeled++;
+        }
+    }
+    if (g_bleMux) xSemaphoreGive(g_bleMux);
+    cv->fillSmoothCircle(rcx, rcy, 4, C_WHITE);   // centre (moi)
+
+    // en-tete (comme le radar WiFi)
+    txt(&fonts::Font2, C_WHITE, CX, 22, middle_center, "BLE SCAN");
     txtf(&fonts::Font2, C_TXTDIM, CX, 40, middle_center, "dev:%d   %lu adv/s", g_bleCount, (unsigned long)g_bleFps);
     if (g_pcapStream) txtf(&fonts::Font0, C_RED, CX, 54, middle_center, "REC pcap -> USB  pcapdrop%lu", (unsigned long)g_pcapDropped);
 
-    // blips : cyan = adresse aleatoire (vie privee), vert = adresse publique
-    uint32_t now = millis();
-    if (g_bleMux) xSemaphoreTake(g_bleMux, portMAX_DELAY);
-    for (int i = 0; i < g_bleCount; i++) {
-        BleDev& d = g_ble[i];
-        if (!d.active) continue;
-        float age = (now - d.last_seen) / 1000.0f;
-        if (age > 12) continue;
-        float a = d.angle * DEG2RAD, frac = rssiToFrac(d.rssi);
-        int bx = rcx + (int)(sinf(a) * frac * R), by = rcy - (int)(cosf(a) * frac * R);
-        uint16_t col = d.randomAddr ? rgb(0,228,228) : rgb(0,255,120);
-        col = fadeCol(col, 1.0f - age / 14.0f);
-        cv->fillCircle(bx, by, 4, col);
-        if (d.company == 0x004C) cv->drawCircle(bx, by, 7, fadeCol(col, 0.6f));  // halo Apple (tres courant)
-    }
-    // les 3 plus forts, listes en bas (dans la corde)
-    int top[3] = {-1,-1,-1}; float best[3] = {-200,-200,-200};
-    for (int i = 0; i < g_bleCount; i++) {
-        if (!g_ble[i].active || now - g_ble[i].last_seen > 12000) continue;
-        for (int s = 0; s < 3; s++) if (g_ble[i].rssi > best[s]) {
-            for (int t = 2; t > s; t--) { best[t] = best[t-1]; top[t] = top[t-1]; }
-            best[s] = g_ble[i].rssi; top[s] = i; break;
-        }
-    }
-    int yy = 360;
-    for (int s = 0; s < 3; s++) {
-        if (top[s] < 0) break;
-        BleDev& d = g_ble[top[s]];
-        const char* cn = bleCompany(d.company);
-        char line[48];
-        const char* nm = d.haveName ? d.name : (cn && cn[0] ? cn : "");
-        if (nm[0]) snprintf(line, sizeof line, "%s  %.0fdBm", nm, d.rssi);
-        else if (d.company != 0xFFFF) snprintf(line, sizeof line, "id%04X  %.0fdBm", d.company, d.rssi);
-        else snprintf(line, sizeof line, "%02X:%02X:%02X  %.0fdBm", d.addr[0], d.addr[1], d.addr[2], d.rssi);
-        txt(&fonts::Font0, d.randomAddr ? rgb(0,228,228) : C_TXT, CX, yy, middle_center, clampName(line, 220, &fonts::Font0));
-        yy += 18;
-    }
-    if (g_bleMux) xSemaphoreGive(g_bleMux);
-
-    footer("<>vue  (cyan=random, vert=public)");
+    footer("<>vue   cyan=random  vert=public");
 }
 
 // ───────────────────────── init / render ──────────────────────────────
