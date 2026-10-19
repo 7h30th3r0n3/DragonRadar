@@ -47,7 +47,9 @@ struct RadarDev {
     bool     attack;
     bool     active;
     bool     hidden;         // SSID masque
-    bool     eapol;          // handshake EAPOL vu
+    bool     eapol;          // au moins un EAPOL-Key vu (= eapolMsgs != 0)
+    uint8_t  eapolMsgs;      // bitmask 4-way : bit0=M1 bit1=M2 bit2=M3 bit3=M4
+    uint8_t  enc;            // 0=inconnu 1=open 2=WEP 3=WPA 4=RSN(WPA2/3)
     bool     hasTarget;      // cible de la derniere attaque connue
     uint8_t  target[6];
 };

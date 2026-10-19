@@ -29,6 +29,10 @@ const char* clampName(const char* s, int maxpx, const lgfx::IFont* f) {
     while (n > 1 && cv->textWidth(out) > maxpx) { out[--n] = 0; }
     return out;
 }
+// libelle court de la classe de chiffrement (RadarDev.enc)
+const char* encName(uint8_t e) {
+    switch (e) { case 1: return "OPEN"; case 2: return "WEP"; case 3: return "WPA"; case 4: return "WPA2"; default: return ""; }
+}
 
 // classes de blip : couleur ET forme distinctes (enum dans radar_types.h)
 BlipCls blipClass(uint8_t type, uint8_t sub, bool attack) {
@@ -88,7 +92,8 @@ void hudFrame() {
 // pied de page anti-clipping : place assez haut pour que la corde du cercle
 // laisse ~290px, et tronque si vraiment trop long. y=SCRH-44 -> largeur ~250px.
 void footer(const char* s) {
-    txt(&fonts::Font2, C_TXTDIM, CX, SCRH - 44, middle_center, clampName(s, 300, &fonts::Font2));
+    // y=422 : demi-corde du cercle ~136px -> clamp 260 (±130) pour ne pas mordre le bord
+    txt(&fonts::Font2, C_TXTDIM, CX, SCRH - 44, middle_center, clampName(s, 260, &fonts::Font2));
 }
 void hudBootMsg(const char* s) {
     if (!cv) return;
@@ -98,14 +103,15 @@ void hudBootMsg(const char* s) {
 }
 // bandeau superieur type scouter
 void radarHeader(const char* view) {
+    // ligne 1 (y=22, rangee la plus etroite ~±98px) : garder court, pas de compteur drop ici
     if (!g_snifferOk) txt(&fonts::Font2, C_RED, CX, 22, middle_center, "SNIFFER FAIL (queue)");
-    else if (g_dropped) txtf(&fonts::Font2, g_chanLock ? C_AMBER : C_GRN, CX, 22, middle_center,
-         "CH %02d %s  %lu f/s  drop%lu", g_channel, g_chanLock ? "LOCK" : "hop", (unsigned long)g_fps, (unsigned long)g_dropped);
     else txtf(&fonts::Font2, g_chanLock ? C_AMBER : C_GRN, CX, 22, middle_center,
          "CH %02d %s   %lu f/s", g_channel, g_chanLock ? "LOCK" : "hop", (unsigned long)g_fps);
     if (g_paused) txtf(&fonts::Font2, C_AMBER, CX, 40, middle_center, "|| PAUSED   dev:%d   atk:%lu", g_orderCount, (unsigned long)g_attackCount);
     else          txtf(&fonts::Font2, C_TXTDIM, CX, 40, middle_center, "%s   dev:%d   atk:%lu", view, g_orderCount, (unsigned long)g_attackCount);
-    if (g_pcapStream) txt(&fonts::Font0, C_RED, CX, 54, middle_center, "REC pcap -> USB (Wireshark)");
+    // ligne 3 (y=54, ~±146px) : flux pcap + pertes pcap ; sinon pertes capture
+    if (g_pcapStream)   txtf(&fonts::Font0, C_RED,   CX, 54, middle_center, "REC pcap -> USB  pcapdrop%lu", (unsigned long)g_pcapDropped);
+    else if (g_dropped) txtf(&fonts::Font0, C_AMBER, CX, 54, middle_center, "drop %lu", (unsigned long)g_dropped);
 }
 
 // ───────────────────────── SPLASH ─────────────────────────────────────
@@ -242,7 +248,16 @@ void drawList() {
         const char* nm = d.ssid[0] ? d.ssid : mac;
         txt(&fonts::Font2, d.attack ? C_RED : C_TXT, 86, y + 11, middle_left, clampName(nm, 190, &fonts::Font2));
         drawRssiBars(348, y + 8, (int)d.rssi, sel ? C_GRN : C_GRN2);
-        txtf(&fonts::Font2, C_TXTDIM, 86, y + 27, middle_left, "ch%d  %s  %ldf", d.channel, radarSubName(d.lastType, d.lastSub), (long)d.frames);
+        // sous-ligne : canal + sous-type (+ HS si handshake vu)
+        if (d.eapolMsgs) {
+            char sub2[72];
+            snprintf(sub2, sizeof sub2, "ch%d %s  HS%d/4", d.channel, radarSubName(d.lastType, d.lastSub), __builtin_popcount(d.eapolMsgs));
+            txt(&fonts::Font2, C_TXTDIM, 86, y + 27, middle_left, clampName(sub2, 250, &fonts::Font2));
+        } else {
+            txtf(&fonts::Font2, C_TXTDIM, 86, y + 27, middle_left, "ch%d %s", d.channel, radarSubName(d.lastType, d.lastSub));
+        }
+        // badge chiffrement a droite (OPEN surligne = cible actionnable)
+        if (d.enc) txt(&fonts::Font0, d.enc == 1 ? C_AMBER : C_TXTDIM, 388, y + 27, middle_right, encName(d.enc));
         y += 40;
     }
     footer("A/updn scroll  <>vue");
@@ -277,7 +292,20 @@ void drawDetail() {
     y += lh;
     txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "last: %s", radarSubName(d.lastType, d.lastSub)); y += lh;
     txtf(&fonts::Font2, C_TXT, CX, y, middle_center, "mgmt %u  ctrl %u  data %u", d.fam[0], d.fam[1], d.fam[2]); y += lh;
-    if (d.hidden || d.eapol) { txtf(&fonts::Font2, C_AMBER, CX, y, middle_center, "%s%s", d.hidden ? "[hidden] " : "", d.eapol ? "[EAPOL]" : ""); y += lh; }
+    // ligne securite : chiffrement (OPEN surligne) + progression du handshake
+    if (d.enc || d.eapolMsgs) {
+        uint16_t ecol = (d.enc == 1) ? C_AMBER : C_TXT;           // OPEN = cible actionnable
+        if (d.eapolMsgs) {
+            int hs = __builtin_popcount(d.eapolMsgs);
+            bool crack = (d.eapolMsgs & 0x03) == 0x03;            // M1+M2 -> suffisant pour hashcat
+            txtf(&fonts::Font2, crack ? C_AMBER : ecol, CX, y, middle_center,
+                 "%s   HS %d/4%s", d.enc ? encName(d.enc) : "enc?", hs, crack ? "  crackable" : "");
+        } else {
+            txtf(&fonts::Font2, ecol, CX, y, middle_center, "%s", encName(d.enc));
+        }
+        y += lh;
+    }
+    if (d.hidden) { txt(&fonts::Font2, C_AMBER, CX, y, middle_center, "[hidden SSID]"); y += lh; }
     if (d.attack) {
         txtf(&fonts::Font2, C_RED, CX, y, middle_center, "ATTACK frames: %u", d.fam[3]); y += lh;
         if (d.hasTarget) { txtf(&fonts::Font2, C_RED, CX, y, middle_center, "target %02X:%02X:%02X:%02X:%02X:%02X",
@@ -313,9 +341,10 @@ void drawChans() {
         if (ah > 0) cv->fillRect(x - 9, baseY - ah, 18, ah, C_RED);   // part attaque en rouge
         txtf(&fonts::Font0, cur ? C_AMBER : C_TXTDIM, x, baseY + 11, middle_center, "%d", c);
     }
-    txtf(&fonts::Font2, g_minRssi > -99 ? C_AMBER : C_TXTDIM, CX, 326, middle_center, "min RSSI filter: %d dBm", g_minRssi);
-    txtf(&fonts::Font0, g_ctrlCapture ? C_AMBER : C_TXTDIM, CX, 346, middle_center, "control frames (ACK/CTS): %s  (A)", g_ctrlCapture ? "ON" : "off");
-    footer(g_paused ? "updn:minRSSI B:resume A:ctrl" : "updn:minRSSI B:pause A:ctrl");
+    txtf(&fonts::Font2, g_minRssi > -99 ? C_AMBER : C_TXTDIM, CX, 322, middle_center, "min RSSI filter: %d dBm", g_minRssi);
+    txtf(&fonts::Font0, g_ctrlCapture ? C_AMBER : C_TXTDIM, CX, 344, middle_center, "control frames (ACK/CTS): %s  (A)", g_ctrlCapture ? "ON" : "off");
+    txtf(&fonts::Font0, g_dropEncData ? C_AMBER : C_TXTDIM, CX, 362, middle_center, "drop encrypted data: %s  (A-hold)", g_dropEncData ? "ON" : "off");
+    footer(g_paused ? "updn:RSSI B:resume A:ctrl Ah:enc" : "updn:RSSI B:pause A:ctrl Ah:enc");
 }
 
 // ───────────────────────── init / render ──────────────────────────────
