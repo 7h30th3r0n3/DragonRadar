@@ -49,7 +49,7 @@ uint32_t  g_chanFrames[14] = {}, g_chanAtk[14] = {};  // activite par canal 1..1
 int       g_minRssi = -99;                        // filtre declutter : cache les plus faibles
 bool      g_paused = false;                        // gel de la capture pour inspecter
 bool      g_ctrlCapture = false;                   // capturer les trames control (ACK/CTS) : OFF = + de debit utile
-volatile bool g_dropEncData = false;               // declutter : jeter les data chiffrees (QoS), garder EAPOL/mgmt/beacons
+volatile bool g_dropEncData = true;                // declutter ON par defaut : jette les data chiffrees (QoS), garde EAPOL/mgmt/beacons (toggle BtnA-hold dans CHANS)
 
 // vues / input
 RView g_view = RV_SPLASH, g_prevView = RV_RADAR;
