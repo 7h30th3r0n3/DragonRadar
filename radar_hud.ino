@@ -308,8 +308,9 @@ void drawChans() {
         if (ah > 0) cv->fillRect(x - 9, baseY - ah, 18, ah, C_RED);   // part attaque en rouge
         txtf(&fonts::Font0, cur ? C_AMBER : C_TXTDIM, x, baseY + 11, middle_center, "%d", c);
     }
-    txtf(&fonts::Font2, g_minRssi > -99 ? C_AMBER : C_TXTDIM, CX, 330, middle_center, "min RSSI filter: %d dBm", g_minRssi);
-    footer(g_paused ? "updn:minRSSI  B:resume  <>" : "updn:minRSSI  B:pause  <>");
+    txtf(&fonts::Font2, g_minRssi > -99 ? C_AMBER : C_TXTDIM, CX, 326, middle_center, "min RSSI filter: %d dBm", g_minRssi);
+    txtf(&fonts::Font0, g_ctrlCapture ? C_AMBER : C_TXTDIM, CX, 346, middle_center, "control frames (ACK/CTS): %s  (A)", g_ctrlCapture ? "ON" : "off");
+    footer(g_paused ? "updn:minRSSI B:resume A:ctrl" : "updn:minRSSI B:pause A:ctrl");
 }
 
 // ───────────────────────── init / render ──────────────────────────────

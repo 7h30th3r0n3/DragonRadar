@@ -4,7 +4,11 @@
 #pragma once
 #include <Arduino.h>
 
-// trame capturee (file RTOS depuis le callback promiscuous)
+// trame capturee (file RTOS). Callback MINIMAL : il copie juste l'entete + un
+// slice brut (RF_RAW octets) ; tout le parsing (SSID/EAPOL/hidden) se fait cote
+// loop dans radarProcess, pour que le callback bloque le moins possible la tache
+// WiFi (sinon le driver drope en amont).
+#define RF_RAW 80
 struct RadarFrame {
     int8_t   rssi;
     uint8_t  channel;
@@ -12,12 +16,10 @@ struct RadarFrame {
     uint8_t  subtype;    // 0..15
     bool     hasSrc;     // false pour ACK/CTS (pas d'emetteur) -> stats only, pas de device
     uint8_t  src[6];     // addr2 (emetteur reel) quand hasSrc
-    uint8_t  ssid_len;
-    char     ssid[33];   // SSID identite : beacon/probe-resp seulement
-    bool     hidden;     // beacon/proberesp avec SSID masque (tag0 longueur 0)
     bool     hasTarget;  // frame d'attaque : addr1 = cible
     uint8_t  target[6];
-    bool     eapol;      // data frame EAPOL (handshake en cours)
+    uint16_t rawLen;     // octets valides dans raw
+    uint8_t  raw[RF_RAW];// debut de trame pour parse differe
 };
 
 // appareil suivi (blip)
