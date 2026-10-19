@@ -387,7 +387,7 @@ void appUpdate() {
         if (g_actAux)  { g_chanLock = !g_chanLock; } // BtnA-hold : lock/hop
         if (g_actBack) { g_alertOn = !g_alertOn; }   // BtnB-hold/PWR : bip deauth on/off
         // swipe bas = suivant, haut = precedent ; si locke -> change de canal
-        if (g_chanLock) { if (g_actDown) chanStep(+1); if (g_actUp) chanStep(-1); }
+        if (g_chanLock) { if (g_actUp) chanStep(+1); if (g_actDown) chanStep(-1); }
         else            { if (g_actDown) cycleSel(+1); if (g_actUp) cycleSel(-1); }
         if (g_actRight) g_view = RV_TYPES;
         if (g_actLeft)  g_view = RV_CHANS;
