@@ -20,9 +20,13 @@ The firmware can stream every captured frame to Wireshark in real time over its 
 
 ```
 chmod +x tools/dragonradar-extcap.py
-mkdir -p ~/.config/wireshark/extcap
-ln -s "$PWD/tools/dragonradar-extcap.py" ~/.config/wireshark/extcap/
+# the personal extcap folder varies by build; find it with:
+#   tshark -G folders | grep -i extcap
+EXTCAP=$(tshark -G folders | awk -F'\t' '/Personal Extcap/{print $2}')
+mkdir -p "$EXTCAP"
+ln -s "$PWD/tools/dragonradar-extcap.py" "$EXTCAP/"
 ```
+(on this machine that folder is `~/.local/lib/wireshark/extcap`, not `~/.config/wireshark/extcap`.)
 
 Open Wireshark, pick "DragonRadar WiFi sniffer", set the serial port (default `/dev/ttyACM0`) in its options, and start. The extcap sends `S` to begin the stream and `X` to stop, so nothing else should hold the port. Frames appear live with full 802.11 dissection; a "REC pcap" marker shows on the watch while streaming.
 

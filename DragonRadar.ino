@@ -116,11 +116,14 @@ void radar_sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t ptype) {
     memcpy(f.raw, p, n); f.rawLen = n;
     if (xQueueSend(radar_queue, &f, 0) != pdTRUE) g_dropped++;   // file pleine -> comptabilise
 
-    // flux Wireshark : trame complete (tronquee a PCAP_CAP) vers la file pcap
+    // flux Wireshark : trame complete vers la file pcap.
+    // esp-idf #886 : sig_len inclut les 4 octets de FCS -> on les retire (sinon
+    // Wireshark dissecte le FCS comme un IE et marque "Malformed").
     if (g_pcapStream && pcap_queue) {
+        uint16_t flen = (len >= 4) ? (uint16_t)(len - 4) : (uint16_t)len;
         PcapFrame pf;
-        pf.origlen = (uint16_t)len;
-        pf.caplen  = (len < PCAP_CAP) ? (uint16_t)len : PCAP_CAP;
+        pf.origlen = flen;
+        pf.caplen  = (flen < PCAP_CAP) ? flen : PCAP_CAP;
         pf.rssi = pkt->rx_ctrl.rssi; pf.channel = pkt->rx_ctrl.channel;
         memcpy(pf.data, p, pf.caplen);
         xQueueSend(pcap_queue, &pf, 0);   // drop silencieux si pleine
